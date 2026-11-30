@@ -5,6 +5,12 @@ Changelog
 
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
+* `ResultGroup.as_completed()` now checks readiness with a single batched
+  storage read (`peek_many()`) per scan instead of one round-trip per pending
+  member, and applies a single shared backoff sleep when nothing is ready.
+  Ready values are still claimed through each result handle, so a value taken
+  by another consumer is never delivered from stale data.
+
 ## 3.5.4
 
 * Fix possible hang if worker holding the stop flag was killed while holding

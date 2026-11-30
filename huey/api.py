@@ -9,7 +9,6 @@ import traceback
 import uuid
 import warnings
 
-from collections import deque
 from functools import partial
 from functools import wraps
 
@@ -1320,17 +1319,73 @@ class ResultGroup(object):
     def __len__(self):
         return len(self._results)
     def as_completed(self, backoff=1.15, max_delay=1.0):
-        res = deque(self._results)
-        delay = {r.id: 0. for r in res}
-        while res:
-            r = res.popleft()
-            if delay[r.id]:
-                time.sleep(delay[r.id])
-            if r._get() is EmptyData:
-                res.append(r)
-                delay[r.id] = min((delay[r.id] or 0.1) * backoff, max_delay)
+        # Group the pending result handles by their storage instance so that
+        # readiness can be checked with a single batched read per storage per
+        # scan, instead of issuing one round-trip for every member. Grouping
+        # also keeps results belonging to different queues or storage backends
+        # isolated from one another.
+        pending = {}
+        for result in self._results:
+            pending.setdefault(result.huey.storage, []).append(result)
+
+        delay = 0.
+        while pending:
+            progress = False
+            for storage, results in list(pending.items()):
+                # Handles that already carry a cached value were read earlier
+                # (e.g. via is_ready()) and no longer exist in the store; they
+                # can be delivered without another storage read. Everything
+                # else is checked with one batched non-destructive read per
+                # storage. Only the key list is used below, so values observed
+                # in that read are never handed straight to the caller.
+                uncached = [r for r in results if r._result is EmptyData]
+                if uncached:
+                    ready = storage.peek_many([r.id for r in uncached])
+                else:
+                    ready = {}
+
+                remaining = []
+                for result in results:
+                    if result._result is EmptyData and result.id not in ready:
+                        remaining.append(result)
+                        continue
+
+                    # Re-claim the value through the result handle itself. The
+                    # batched peek only proved readiness: another consumer may
+                    # have popped the value in the meantime, in which case the
+                    # handle must not deliver the stale value it saw above.
+                    value = result._get()
+                    if value is EmptyData:
+                        remaining.append(result)  # Stolen, keep waiting.
+                        continue
+
+                    progress = True
+                    # Follow the single-Result conventions: a stored Error is
+                    # raised as a TaskException, everything else (including
+                    # None) is yielded as-is.
+                    if isinstance(value, Error):
+                        raise TaskException(value.metadata)
+                    yield value
+
+                # Drop fully-resolved groups immediately so the next scan does
+                # not issue a pointless read for a storage with nothing left.
+                if remaining:
+                    pending[storage] = remaining
+                else:
+                    del pending[storage]
+
+            # Everything across every storage was delivered.
+            if not pending:
+                break
+
+            if progress:
+                # At least one value was delivered, scan again immediately.
+                delay = 0.
             else:
-                yield r.get()
+                # Nothing ready anywhere: back off once for the whole batch,
+                # rather than sleeping separately for every member.
+                delay = min((delay or 0.1) * backoff, max_delay)
+                time.sleep(delay)
 
 
 class ChordResult(object):

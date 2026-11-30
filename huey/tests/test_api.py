@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import inspect
 import pickle
+import threading
 import time
 
 from huey.api import ChordResult
@@ -42,6 +43,12 @@ class ExcCounter(Exception):
         self._v = ExcCounter.counter
     def __repr__(self):
         return 'ExcCounter(%s)' % self._v
+
+
+class _StopDriving(Exception):
+    # Internal sentinel raised by the patched time.sleep to stop a generator
+    # that would otherwise block inside a backoff loop.
+    pass
 
 
 
@@ -1337,6 +1344,357 @@ class TestQueue(BaseTestCase):
         assertPeriodic(21, 0, ['sleep', 'first_half'])
         assertPeriodic(21, 30, ['first_half'])
         assertPeriodic(21, 31, [])
+
+
+class TestResultGroup(BaseTestCase):
+    def setUp(self):
+        super(TestResultGroup, self).setUp()
+        self.sleeps = []
+        self._orig_sleep = time.sleep
+        time.sleep = lambda s: self.sleeps.append(s)
+
+    def tearDown(self):
+        time.sleep = self._orig_sleep
+        super(TestResultGroup, self).tearDown()
+
+    def _tasks(self, n):
+        @self.huey.task()
+        def task_a(n):
+            return n
+        return [task_a(i) for i in range(n)]
+
+    def _count_storage_calls(self):
+        # Count the storage-facing operations the iterator relies on:
+        # peek_many() is the batched readiness read, pop_data() is the
+        # destructive claim of a delivered value. peek_data() is only an
+        # internal primitive some backends use to implement peek_many(), so it
+        # is not part of the asserted contract.
+        calls = {'peek_many': 0, 'pop_data': 0}
+        storage = self.huey.storage
+        orig = {k: getattr(storage, k) for k in calls}
+
+        def make(name):
+            def wrapped(*args, **kwargs):
+                calls[name] += 1
+                return orig[name](*args, **kwargs)
+            return wrapped
+
+        for name in calls:
+            setattr(storage, name, make(name))
+        return calls, orig
+
+    def _restore_storage(self, orig):
+        for name, fn in orig.items():
+            setattr(self.huey.storage, name, fn)
+
+    def _drive(self, gen, max_idle_rounds=100):
+        # Bound the number of no-progress scans. When no value is ready a
+        # single next() runs a whole scan and then blocks inside time.sleep, so
+        # the patched sleep raises after the given number of idle rounds to
+        # hand control back to the test. Values from productive scans are
+        # collected first.
+        self.sleeps = []
+        self._idle_limit = max_idle_rounds
+
+        def fake_sleep(seconds):
+            self.sleeps.append(seconds)
+            if len(self.sleeps) >= self._idle_limit:
+                raise _StopDriving()
+
+        time.sleep = fake_sleep
+        values = []
+        try:
+            while True:
+                try:
+                    values.append(next(gen))
+                except StopIteration:
+                    break
+        except _StopDriving:
+            pass
+        finally:
+            time.sleep = self._orig_sleep
+        return values
+
+    def test_as_completed_basic(self):
+        results = self._tasks(5)
+        group = ResultGroup(results)
+
+        # Nothing ready yet: the generator backs off instead of busy-looping.
+        gen = group.as_completed()
+        self.assertEqual(self._drive(gen, max_idle_rounds=3), [])
+        self.assertEqual(len(self.sleeps), 3)
+        self.assertTrue(all(s > 0 for s in self.sleeps))
+        gen.close()
+
+        # Execute all tasks; results are now delivered regardless of order.
+        for _ in range(5):
+            self.execute_next()
+        values = list(group.as_completed())
+        self.assertEqual(sorted(values), [0, 1, 2, 3, 4])
+
+        # Destructive reads consumed every result.
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_as_completed_yields_as_ready(self):
+        results = self._tasks(6)
+        # Make every other result available up front by value.
+        ready_values = {0, 2, 4}
+        pending = []
+        while len(self.huey):
+            task = self.huey.dequeue()
+            if task.args[0] in ready_values:
+                self.huey.execute(task)
+            else:
+                pending.append(task)
+        for task in pending:
+            self.huey.enqueue(task)
+
+        calls, orig = self._count_storage_calls()
+        try:
+            gen = ResultGroup(results).as_completed()
+            first = [next(gen), next(gen), next(gen)]
+        finally:
+            self._restore_storage(orig)
+
+        self.assertEqual(sorted(first), [0, 2, 4])
+        # A single batched readiness read served all three ready members,
+        # regardless of how many members are still pending.
+        self.assertEqual(calls['peek_many'], 1)
+        # Each delivered value was claimed destructively, once per member.
+        self.assertEqual(calls['pop_data'], 3)
+
+    def test_as_completed_batched_readiness(self):
+        # With most tasks still running, one scan performs a single batched
+        # storage read rather than one round-trip per pending member.
+        results = self._tasks(20)
+        self.execute_next()  # Only the first task finished.
+
+        calls, orig = self._count_storage_calls()
+        try:
+            gen = ResultGroup(results).as_completed()
+            value = next(gen)
+        finally:
+            self._restore_storage(orig)
+
+        self.assertEqual(value, 0)
+        # One batched read covered all 20 pending members in a single call.
+        self.assertEqual(calls['peek_many'], 1)
+        self.assertEqual(calls['pop_data'], 1)
+
+    def test_as_completed_partial_consumption(self):
+        # Reading a few items from the iterator and then continuing must still
+        # deliver all the remaining results.
+        results = self._tasks(6)
+        for _ in range(6):
+            self.execute_next()
+
+        gen = ResultGroup(results).as_completed()
+        first = [next(gen), next(gen)]
+        self.assertEqual(len(first), 2)
+
+        rest = list(gen)
+        self.assertEqual(sorted(first + rest), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_as_completed_none_value(self):
+        huey = MemoryHuey(store_none=True, utc=False)
+
+        @huey.task()
+        def task_none(n):
+            return None
+
+        results = [task_none(i) for i in range(3)]
+        for _ in range(3):
+            huey.execute(huey.dequeue())
+
+        values = list(ResultGroup(results).as_completed())
+        self.assertEqual(values, [None, None, None])
+
+    def test_as_completed_error_raises(self):
+        @self.huey.task()
+        def task_fail(n):
+            raise TestError('fail %s' % n)
+
+        @self.huey.task()
+        def task_ok(n):
+            return n
+
+        r_fail = task_fail(0)
+        r_ok = task_ok(1)
+        self.execute_next()  # Failing task stores an Error.
+        self.execute_next()  # Successful task stores its value.
+
+        gen = ResultGroup([r_fail, r_ok]).as_completed()
+        # The Error follows the single-Result convention and raises.
+        exc = self.trap_exception(lambda: list(gen))
+        self.assertEqual(exc.metadata['error'], 'TestError(fail 0)')
+
+    def test_as_completed_stolen_result(self):
+        # A value observed by the batched readiness check may be consumed by
+        # another consumer before we claim it: the stale value must never be
+        # delivered, and the handle stays pending until a fresh value appears.
+        results = self._tasks(2)
+        self.execute_next()  # First result is ready.
+        storage = self.huey.storage
+        real_peek_many = storage.peek_many
+        real_pop = storage.pop_data
+        stolen = threading.Event()
+
+        # On the very first batched peek, observe readiness but immediately
+        # steal the value before the iterator claims it.
+        def peek_then_steal(keys):
+            found = real_peek_many(keys)
+            if found and not stolen.is_set():
+                stolen.set()
+                for key in list(found):
+                    real_pop(key)
+            return found
+        storage.peek_many = peek_then_steal
+
+        # A background thread publishes a fresh value for the first task while
+        # the iterator is parked in its backoff sleep.
+        def publish():
+            stolen.wait(5.0)  # Wait for the observed-and-lost first value.
+            self.huey.put_result(results[0].id, 99)
+        writer = threading.Thread(target=publish)
+        writer.start()
+
+        try:
+            time.sleep = self._orig_sleep  # Real sleeps while the writer runs.
+            values = []
+            gen = ResultGroup(results).as_completed()
+            for value in gen:
+                values.append(value)
+                break  # Stop after the first genuinely claimed value.
+            writer.join(5.0)
+            gen.close()  # The second task never ran.
+        finally:
+            storage.peek_many = real_peek_many
+
+        self.assertEqual(values, [99])
+        # The stolen value was never delivered.
+        self.assertNotIn(0, values)
+
+    def test_as_completed_storage_isolation(self):
+        # Results belonging to different storage instances must be checked
+        # against their own storage and never cross-contaminate.
+        other = MemoryHuey('huey-other', utc=False)
+
+        @self.huey.task()
+        def task_a(n):
+            return n
+
+        @other.task()
+        def task_b(n):
+            return n * 10
+
+        r1 = task_a(1)
+        r2 = task_b(2)
+        self.assertEqual(self.execute_next(), 1)
+        self.assertEqual(other.execute(other.dequeue()), 20)
+
+        values = sorted(ResultGroup([r1, r2]).as_completed())
+        self.assertEqual(values, [1, 20])
+
+    def test_as_completed_backoff_params(self):
+        # The documented signature and backoff parameters are preserved.
+        import inspect
+        sig = inspect.signature(ResultGroup.as_completed)
+        self.assertEqual(list(sig.parameters), ['self', 'backoff',
+                                                'max_delay'])
+        self.assertEqual(sig.parameters['backoff'].default, 1.15)
+        self.assertEqual(sig.parameters['max_delay'].default, 1.0)
+
+        results = self._tasks(1)
+        gen = ResultGroup(results).as_completed(backoff=2.0, max_delay=0.5)
+        self._drive(gen, max_idle_rounds=3)
+        gen.close()
+        # Exponential backoff capped at max_delay.
+        self.assertEqual(self.sleeps[0], 0.1 * 2.0)
+        self.assertEqual(self.sleeps[1], 0.1 * 4.0)
+        self.assertEqual(self.sleeps[2], 0.5)
+
+    def test_as_completed_uses_native_batch_read(self):
+        # Storages with a native batched peek_many() (Redis HMGET/MGET, SQLite
+        # IN-lookup) must be hit once per scan; the per-item peek_data() must
+        # never be called by the iterator.
+        from huey.storage import MemoryStorage
+
+        class NativeBatchStorage(MemoryStorage):
+            def __init__(self):
+                super(NativeBatchStorage, self).__init__()
+                self.batch_calls = 0
+                self.item_calls = 0
+
+            def peek_many(self, keys):
+                self.batch_calls += 1
+                # A genuine single round-trip, not a per-item loop.
+                return {k: self._results[k] for k in keys
+                        if k in self._results}
+
+            def peek_data(self, key):
+                self.item_calls += 1
+                return super(NativeBatchStorage, self).peek_data(key)
+
+        storage = NativeBatchStorage()
+        self.huey.storage = storage
+
+        @self.huey.task()
+        def task_a(n):
+            return n
+        results = [task_a(i) for i in range(8)]
+        for _ in range(8):
+            self.execute_next()
+
+        # Reset counters: execute() also calls peek_many() for revocation
+        # checks; only the iterator's reads are under test here.
+        storage.batch_calls = 0
+        storage.item_calls = 0
+        values = sorted(ResultGroup(results).as_completed())
+        self.assertEqual(values, list(range(8)))
+        self.assertEqual(storage.batch_calls, 1)
+        self.assertEqual(storage.item_calls, 0)
+
+    def test_as_completed_custom_storage_fallback(self):
+        # A custom storage that only implements the single-key primitives
+        # (peek_data/pop_data) keeps working through the base peek_many()
+        # fallback, which simply loops over peek_data().
+        from huey.storage import MemoryStorage
+
+        class MinimalStorage(MemoryStorage):
+            # Deliberately do NOT override peek_many.
+            pass
+
+        storage = MinimalStorage()
+        self.huey.storage = storage
+
+        @self.huey.task()
+        def task_a(n):
+            return n
+        results = [task_a(i) for i in range(4)]
+        for _ in range(4):
+            self.execute_next()
+
+        values = sorted(ResultGroup(results).as_completed())
+        self.assertEqual(values, [0, 1, 2, 3])
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_as_completed_precached_handle(self):
+        # A handle whose value was already read into it (e.g. via is_ready())
+        # is delivered without another storage lookup, even though the value no
+        # longer exists in the store.
+        @self.huey.task()
+        def task_a(n):
+            return n + 100
+
+        r1, r2 = task_a(0), task_a(1)
+        self.execute_next()  # r1's value is in the store.
+        self.assertTrue(r1.is_ready())  # Pops and caches r1's value.
+        self.assertEqual(self.huey.result_count(), 0)
+        self.execute_next()  # r2's value is in the store.
+
+        values = sorted(ResultGroup([r1, r2]).as_completed())
+        self.assertEqual(values, [100, 101])
 
 
 class TestAsyncTasks(BaseTestCase):

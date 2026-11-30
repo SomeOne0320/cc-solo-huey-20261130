@@ -2141,8 +2141,16 @@ Result
             for value in result_group.as_completed():
                 process(value)
 
-        The generator polls each result handle in a round-robin fashion with
-        exponential backoff, yielding values as they appear.
+        The generator checks which results are ready using a single batched
+        read of the result store per scan (``peek_many()``), so a scan costs
+        one storage round-trip regardless of how many members are still
+        pending. Ready values are then re-read through their own result handle,
+        which means a value another consumer took in the meantime is never
+        delivered from stale data. When nothing is ready the whole batch waits
+        once with exponential backoff, rather than sleeping separately for each
+        pending member. Results belonging to different queues or storage
+        backends are kept isolated. Values follow the usual :py:class:`Result`
+        conventions: stored errors are raised, and ``None`` is yielded as-is.
 
     .. py:method:: __getitem__(idx)
 
