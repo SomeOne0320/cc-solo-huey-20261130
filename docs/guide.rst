@@ -169,6 +169,46 @@ Huey also provides shortcuts for :py:func:`crontab.daily` and
         # This task runs every hour, on the hour.
         ...
 
+Per-task timezones
+------------------
+
+By default, periodic tasks are evaluated using the Huey instance's time
+interpretation: UTC when ``utc=True`` (the default) or the consumer machine's
+local time when ``utc=False``. When a single consumer serves locations in
+different regions, you can give each task its own IANA timezone, and the
+schedule is evaluated against that region's wall-clock time:
+
+.. code-block:: python
+
+    @huey.periodic_task(crontab(minute='0', hour='9'),
+                        timezone='Asia/Tokyo')
+    def tokyo_handoff():
+        # Runs at 09:00 Tokyo time.
+        ...
+
+    @huey.periodic_task(crontab(minute='0', hour='9'),
+                        timezone='America/New_York')
+    def new_york_handoff():
+        # Runs at 09:00 New York time (honoring daylight saving).
+        ...
+
+At any given scheduler check the two tasks see different local dates and
+times, and daylight saving transitions are handled using the IANA database:
+
+* When clocks are turned **forward**, the skipped local times do not exist, so
+  a task scheduled in that hour simply does not run that day (it is not
+  "caught up" later).
+* When clocks are turned **back**, a local time is ambiguous (it occurs
+  twice). The task only runs on the *first* occurrence, so it is not enqueued
+  twice.
+
+The rule also applies to custom ``validate_datetime`` callables: they receive
+a naive ``datetime`` holding the task's local wall-clock time. An invalid
+timezone name raises ``InvalidTimezone`` when the decorated task is declared.
+
+Tasks without a ``timezone`` are unaffected, and delayed tasks or retries
+continue to use their existing ``eta`` semantics.
+
 For more information see the following API documentation:
 
 * :py:meth:`~Huey.periodic_task`

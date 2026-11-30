@@ -5,6 +5,13 @@ Changelog
 
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
+* Add per-periodic-task `timezone` parameter. Accepts an IANA timezone name
+  (e.g. `America/New_York`); the scheduler evaluates that task's cron /
+  `validate_datetime` rule against the region's local time, honoring daylight
+  saving transitions. Skipped local times are not caught up; ambiguous times
+  fire only on the first occurrence. Invalid timezones raise `InvalidTimezone`
+  at declaration time. Tasks without a timezone are unchanged.
+
 ## 3.5.4
 
 * Fix possible hang if worker holding the stop flag was killed while holding

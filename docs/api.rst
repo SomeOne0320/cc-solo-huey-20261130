@@ -453,7 +453,7 @@ Huey object
         revocation, etc.), see :py:class:`TaskWrapper`, :py:class:`Task`,
         and :py:class:`Result`.
 
-    .. py:method:: periodic_task(validate_datetime, retries=0, retry_delay=0, retry_backoff=0, priority=None, context=False, name=None, expires=None, timeout=None, **kwargs)
+    .. py:method:: periodic_task(validate_datetime, retries=0, retry_delay=0, retry_backoff=0, priority=None, context=False, name=None, expires=None, timeout=None, timezone=None, **kwargs)
 
         :param function validate_datetime: function which accepts a
             ``datetime`` instance and returns whether the task should be
@@ -483,6 +483,13 @@ Huey object
             ``gevent.Timeout``. When using with threads it is necessary to use
             cooperative timeout checking. See :ref:`cooperative-timeout` for
             example.
+        :param timezone: optional IANA timezone name, e.g.
+            ``'America/New_York'``, used to interpret the schedule for this
+            task. When omitted, the task uses the Huey instance's existing
+            time interpretation (UTC by default, or local time when
+            ``utc=False``). An invalid timezone name raises
+            :py:class:`InvalidTimezone` (a ``ValueError``) when the task is
+            declared.
         :param kwargs: arbitrary key/value arguments that are passed to the
             :py:class:`TaskWrapper` instance.
         :returns: a :py:class:`TaskWrapper` that wraps the decorated function
@@ -502,6 +509,33 @@ Huey object
             def update_feeds():
                 for feed in my_list_of_feeds:
                     fetch_feed_data(feed)
+
+        To schedule a task against the wall-clock time of a specific region,
+        pass an IANA timezone name. Each task is evaluated independently, so a
+        single Huey instance can serve stores in several timezones:
+
+        .. code-block:: python
+
+            @huey.periodic_task(crontab(minute='0', hour='9'),
+                                timezone='Asia/Tokyo')
+            def tokyo_handoff():
+                ...
+
+            @huey.periodic_task(crontab(minute='0', hour='9'),
+                                timezone='America/New_York')
+            def new_york_handoff():
+                ...
+
+        Both tasks run at 09:00 *local* time, even though the Huey instance
+        records times in UTC. Tasks without a ``timezone`` continue to use the
+        instance's existing time interpretation. The same conversion applies to
+        a custom ``validate_datetime`` function, which receives the naive
+        local datetime for the task's timezone. When clocks are turned forward,
+        local times that do not exist are skipped; when they are turned back,
+        an ambiguous local time is only matched on its first occurrence.
+
+        Delayed tasks and retries are unaffected by ``timezone`` -- their
+        ``eta`` values are still interpreted exactly as before.
 
         .. note::
             Because functions decorated with ``periodic_task`` are meant to be
@@ -2346,6 +2380,13 @@ Exceptions
 
     General exception raised by :py:class:`Result` handles when reading the
     result of a task that failed due to an error.
+
+.. py:class:: InvalidTimezone
+
+    Raised when :py:meth:`Huey.periodic_task` is given a ``timezone`` that is
+    neither a valid IANA timezone name nor a ``tzinfo`` instance. It subclasses
+    both :py:class:`~huey.exceptions.ConfigurationError` and ``ValueError``,
+    and is raised when the decorated task is declared.
 
 Storage
 -------

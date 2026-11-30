@@ -14,5 +14,6 @@ from huey.tests.test_signals import *
 from huey.tests.test_sql_huey import *
 from huey.tests.test_stats import *
 from huey.tests.test_storage import *
+from huey.tests.test_timezone import *
 from huey.tests.test_utils import *
 from huey.tests.test_wrappers import *

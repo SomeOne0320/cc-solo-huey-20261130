@@ -7,10 +7,19 @@ import sys
 import threading
 import time
 import warnings
+
 try:
     import fcntl
 except ImportError:
     fcntl = None
+
+try:
+    from zoneinfo import ZoneInfo
+    from zoneinfo import ZoneInfoNotFoundError
+except ImportError:  # Python < 3.9.
+    ZoneInfo = ZoneInfoNotFoundError = None
+
+from huey.exceptions import InvalidTimezone
 
 
 if sys.version_info < (3, 12):
@@ -76,6 +85,56 @@ def local_to_utc(dt):
     Converts a naive local datetime.datetime in UTC time zone.
     """
     return datetime.datetime(*time.gmtime(time.mktime(dt.timetuple()))[:6])
+
+
+def get_timezone(timezone):
+    """
+    Resolve ``timezone`` to a :py:class:`datetime.tzinfo` instance.
+
+    Accepts ``None`` (returns ``None``), a ``tzinfo`` instance, or an IANA
+    timezone name such as ``'America/New_York'``. Invalid names raise
+    :py:class:`InvalidTimezone` (a ``ValueError`` subclass).
+    """
+    if timezone is None:
+        return None
+    elif isinstance(timezone, str):
+        if ZoneInfo is None:
+            raise InvalidTimezone(
+                'zoneinfo is not available in this Python version.')
+        try:
+            return ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise InvalidTimezone('Invalid timezone: %r' % timezone)
+    elif isinstance(timezone, datetime.tzinfo):
+        return timezone
+    raise InvalidTimezone('Invalid timezone: %r' % (timezone,))
+
+
+def localtime_in(timestamp, timezone, utc=True):
+    """
+    Convert a naive Huey timestamp into the local wall-clock time of
+    ``timezone``.
+
+    Huey timestamps are naive. When ``utc=True`` they represent UTC, otherwise
+    they represent the local time of the machine running the consumer. The
+    result is a naive :py:class:`datetime.datetime` whose fields reflect the
+    local date and time in ``timezone``. Returns a ``(datetime, fold)`` tuple;
+    ``fold`` is ``1`` for the second occurrence of an ambiguous local time
+    (i.e. when the clocks are turned back and the same wall-clock time is seen
+    twice).
+    """
+    if timestamp.tzinfo is not None:
+        aware = timestamp
+    elif utc:
+        aware = timestamp.replace(tzinfo=datetime.timezone.utc)
+    else:
+        # Attach the local timezone of this machine. The ``fold`` attribute is
+        # meaningful here, since a naive local timestamp during a backward DST
+        # transition is ambiguous.
+        aware = timestamp.astimezone()
+
+    local = aware.astimezone(timezone)
+    return local.replace(tzinfo=None), local.fold
 
 
 def normalize_expire_time(expires, utc=True):

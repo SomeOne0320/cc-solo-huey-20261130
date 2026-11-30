@@ -39,10 +39,12 @@ from huey.storage import RedisStorage
 from huey.storage import SqliteStorage
 from huey.utils import ChordConfig
 from huey.utils import Error
-from huey.utils import SKIPPED
+from huey.utils import get_timezone
+from huey.utils import localtime_in
 from huey.utils import noop_context
 from huey.utils import normalize_expire_time
 from huey.utils import normalize_time
+from huey.utils import SKIPPED
 from huey.utils import utcnow
 
 
@@ -188,10 +190,25 @@ class Huey(object):
 
     def periodic_task(self, validate_datetime, retries=0, retry_delay=0,
                       retry_backoff=0, priority=None, context=False, name=None,
-                      expires=None, timeout=None, **kwargs):
+                      expires=None, timeout=None, timezone=None, **kwargs):
         TaskWrapper = self.task_wrapper_class
+        huey = self
+        # Resolve (and validate) the timezone now, when the task is declared.
+        # An invalid IANA name raises InvalidTimezone (a ValueError).
+        tzinfo = get_timezone(timezone)
+
         def decorator(func):
             def method_validate(self, timestamp):
+                if tzinfo is not None:
+                    # Interpret the scheduler's timestamp in this task's
+                    # timezone and validate against the local wall-clock time.
+                    local_timestamp, fold = localtime_in(
+                        timestamp, tzinfo, huey.utc)
+                    if fold:
+                        # Ambiguous local time: it occurs twice when the clocks
+                        # are turned back. Only run on the first occurrence.
+                        return False
+                    timestamp = local_timestamp
                 return validate_datetime(timestamp)
 
             return TaskWrapper(
@@ -206,6 +223,7 @@ class Huey(object):
                 default_expires=expires,
                 default_timeout=timeout,
                 validate_datetime=method_validate,
+                timezone=tzinfo,
                 task_base=PeriodicTask,
                 **kwargs)
 
@@ -716,7 +734,15 @@ class Huey(object):
                 logger.exception('Unable to deserialize task.')
         return accum
 
-    def read_periodic(self, timestamp):
+    def read_periodic(self, timestamp=None):
+        """
+        Return the periodic tasks that should be run at ``timestamp``.
+
+        Each task is evaluated using its own timezone (if one was given to
+        :py:meth:`periodic_task`), otherwise using the Huey instance's time
+        interpretation. This is the same check the scheduler uses, so it can
+        be used to preview which tasks would be enqueued at a given time.
+        """
         if timestamp is None:
             timestamp = self._get_timestamp()
         return [task for task in self._registry.periodic_tasks
@@ -929,6 +955,9 @@ def _signature(task, args=(), kwargs=None):
 
 
 class PeriodicTask(Task):
+    #: Optional tzinfo used to interpret scheduler timestamps for this task.
+    timezone = None
+
     def validate_datetime(self, timestamp):
         return False
 
