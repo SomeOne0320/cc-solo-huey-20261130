@@ -2021,13 +2021,124 @@ class TestChordPrimitive(BaseTestCase):
         def agg(ns):
             return ns
 
-        r = self.huey.enqueue(chord([prod.s(1), prod.s(2)], agg.s()))
+        m1, m2 = prod.s(1), prod.s(2)
+        r = self.huey.enqueue(chord([m1, m2], agg.s()))
+        cid = m1.chord_config.cid
         for _ in range(3):
             self.execute_next()
         self.assertEqual(r(), [1, 2])
         self.assertEqual(r.results(), [1, 2])
-        self.assertEqual(self.huey.storage._counters, {})
+
+        # The per-member result slots are fully removed from the result store.
         self.assertEqual(self.huey.result_count(), 0)
+        slot_keys = ['chord:%s:%s' % (cid, i) for i in range(2)]
+        self.assertEqual(self.huey.storage.peek_many(slot_keys), {})
+
+        # A completion flag remains in the counter store so that a member
+        # redelivered after completion cannot dispatch the callback again.
+        self.assertEqual(self.huey.storage._counters,
+                         {'chord:%s:done' % cid: 1})
+
+    def test_chord_duplicate_member_redelivery(self):
+        # The reported incident: a worker is handed an already-delivered member
+        # task again. The same member position must only ever contribute once,
+        # and the callback must not fire until every member is truly finished.
+        @self.huey.task()
+        def prod(n):
+            return n + 1
+
+        @self.huey.task()
+        def agg(ns):
+            return ns
+
+        members = [prod.s(i) for i in range(3)]
+        r = self.huey.enqueue(chord(members, agg.s()))
+        cid = members[0].chord_config.cid
+        tasks = [self.huey.dequeue() for _ in range(3)]
+
+        self.huey.execute(tasks[0])
+        self.huey.execute(tasks[1])
+        self.assertEqual(len(self.huey), 0)  # Still waiting on member two.
+
+        # Redeliver an already-completed member: no early callback, no extra
+        # completion counted for that position.
+        self.huey.execute(tasks[0])
+        self.assertEqual(len(self.huey), 0)
+        self.assertFalse(
+            self.huey.storage.has_counter('chord:%s:done' % cid))
+
+        # The genuinely-last member finishing dispatches the callback once.
+        self.huey.execute(tasks[2])
+        self.assertEqual(len(self.huey), 1)
+        cb = self.huey.dequeue()
+        self.assertEqual(cb.args[0], [1, 2, 3])
+        self.assertEqual(len(self.huey), 0)
+
+        # Further stale redeliveries of any member never re-dispatch.
+        for t in tasks:
+            self.huey.execute(t)
+        self.assertEqual(len(self.huey), 0)
+
+    def test_chord_duplicate_member_first_state_wins(self):
+        @self.huey.task()
+        def prod(n):
+            return n
+
+        @self.huey.task()
+        def agg(ns):
+            return ns
+
+        members = [prod.s(1), prod.s(2)]
+        self.huey.enqueue(chord(members, agg.s()))
+        cc = members[0].chord_config
+        tasks = [self.huey.dequeue() for _ in range(2)]
+
+        # Report two different terminal values for the same member position.
+        self.huey._check_chord(cc, 'first')
+        self.huey._check_chord(cc, 'second')
+        slot = 'chord:%s:%s' % (cc.cid, cc.idx)
+        self.assertEqual(self.huey.get(slot, peek=True), 'first')
+
+    def test_chord_concurrent_registration_dispatches_once(self):
+        import threading
+
+        @self.huey.task()
+        def prod(n):
+            return n + 1
+
+        @self.huey.task()
+        def agg(ns):
+            return ns
+
+        size = 8
+        for _ in range(25):
+            members = [prod.s(i) for i in range(size)]
+            self.huey.enqueue(chord(members, agg.s()))
+            tasks = [self.huey.dequeue() for _ in range(size)]
+
+            # Every member completes several times, all released at once so the
+            # registrations race on the shared storage.
+            barrier = threading.Barrier(size * 3)
+
+            def run(task):
+                barrier.wait()
+                self.huey.execute(task)
+
+            threads = []
+            for task in tasks:
+                for _ in range(3):
+                    t = threading.Thread(target=run, args=(task,))
+                    threads.append(t)
+                    t.start()
+            for t in threads:
+                t.join()
+
+            # Exactly one callback, carrying the full ordered result list.
+            self.assertEqual(len(self.huey), 1)
+            cb = self.huey.dequeue()
+            self.assertEqual(cb.args[0], list(range(1, size + 1)))
+            self.huey.storage.flush_results()
+            self.huey.storage.flush_counters()
 
     def test_chord_member_retry_then_success(self):
         # A chord member that fails once, then succeeds on retry, should

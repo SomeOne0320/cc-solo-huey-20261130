@@ -234,6 +234,49 @@ class StorageTests(object):
         self.assertEqual(self.s.pop_data('k1'), b'test')
         self.assertEqual(self.s.incr('k1'), 4)
 
+    def test_put_counter_if_empty(self):
+        # The first write succeeds and is visible; subsequent writes lose and
+        # leave the original value untouched.
+        self.assertTrue(self.s.put_counter_if_empty('c1', 1))
+        self.assertTrue(self.s.has_counter('c1'))
+        self.assertFalse(self.s.put_counter_if_empty('c1', 2))
+        self.assertEqual(self.s.incr('c1', 0), 1)
+        self.assertTrue(self.s.has_counter('c1'))
+
+        # A fresh key can still be claimed; deletion makes it claimable again.
+        self.assertTrue(self.s.put_counter_if_empty('c2'))
+        self.s.delete_counter('c1')
+        self.assertFalse(self.s.has_counter('c1'))
+        self.assertTrue(self.s.put_counter_if_empty('c1', 5))
+        self.assertEqual(self.s.incr('c1', 0), 5)
+
+        # Counter store is independent of the result store.
+        self.s.put_data('c1', b'result')
+        self.assertTrue(self.s.has_counter('c1'))
+        self.assertEqual(self.s.peek_data('c1'), b'result')
+        self.s.flush_counters()
+        self.assertFalse(self.s.has_counter('c1'))
+        self.assertEqual(self.s.peek_data('c1'), b'result')
+
+    def test_put_counter_if_empty_concurrent(self):
+        nthreads = 8
+        barrier = threading.Barrier(nthreads)
+        winners = []
+
+        def run(n):
+            barrier.wait()
+            if self.s.put_counter_if_empty('race', n):
+                winners.append(n)
+
+        threads = [threading.Thread(target=run, args=(n,))
+                   for n in range(nthreads)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+
+        # Exactly one thread claims the counter key.
+        self.assertEqual(len(winners), 1)
+        self.assertTrue(self.s.has_counter('race'))
+
     @slow_test()
     def test_consumer_integration(self):
         @self.huey.task()

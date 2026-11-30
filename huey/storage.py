@@ -265,6 +265,21 @@ class BaseStorage(object):
         """
         raise NotImplementedError
 
+    def put_counter_if_empty(self, key, value=1):
+        """
+        Atomically write a value to the counter store only if no value exists
+        for the given key.
+
+        :return: Boolean whether the value was set (i.e. the key was absent).
+        """
+        raise NotImplementedError
+
+    def has_counter(self, key):
+        """
+        Return whether a value is stored in the counter store for the key.
+        """
+        raise NotImplementedError
+
     def result_store_size(self):
         """
         :return: Number of key/value pairs in the result store.
@@ -326,6 +341,8 @@ class BlackHoleStorage(BaseStorage):
     def put_if_empty(self, key, value, ttl=None): return True
     def incr(self, key, amount=1): return amount
     def delete_counter(self, key): pass
+    def put_counter_if_empty(self, key, value=1): return True
+    def has_counter(self, key): return False
     def result_store_size(self): return 0
     def result_items(self): return {}
     def flush_results(self): pass
@@ -425,6 +442,17 @@ class MemoryStorage(BaseStorage):
     def delete_counter(self, key):
         with self._lock:
             self._counters.pop(key, None)
+
+    def put_counter_if_empty(self, key, value=1):
+        with self._lock:
+            if key in self._counters:
+                return False
+            self._counters[key] = value
+            return True
+
+    def has_counter(self, key):
+        with self._lock:
+            return key in self._counters
 
     def result_store_size(self):
         return len(self._results)
@@ -642,6 +670,12 @@ class RedisStorage(BaseStorage):
     def delete_counter(self, key):
         self.conn.hdel(self.counter_key, key)
 
+    def put_counter_if_empty(self, key, value=1):
+        return bool(self.conn.hsetnx(self.counter_key, key, value))
+
+    def has_counter(self, key):
+        return bool(self.conn.hexists(self.counter_key, key))
+
     def result_store_size(self):
         return self.conn.hlen(self.result_key)
 
@@ -713,6 +747,13 @@ class RedisExpireStorage(RedisStorage):
 
     def delete_counter(self, key):
         self.conn.delete(self.counter_key(key))
+
+    def put_counter_if_empty(self, key, value=1):
+        return bool(self.conn.set(self.counter_key(key), value, nx=True,
+                                  ex=self._expire_time))
+
+    def has_counter(self, key):
+        return self.conn.exists(self.counter_key(key)) != 0
 
     def _result_keys(self):
         return self.conn.scan_iter(match=self.result_prefix + b'*')
@@ -1061,6 +1102,22 @@ class SqliteStorage(BaseSqlStorage):
         self.sql('delete from counter where queue = ? and key = ?',
                  (self.name, key), commit=True)
 
+    def put_counter_if_empty(self, key, value=1):
+        try:
+            with self.db(commit=True) as curs:
+                curs.execute('insert or abort into counter '
+                             '(queue, key, value) values (?, ?, ?)',
+                             (self.name, key, value))
+        except self.integrity_error:
+            return False
+        else:
+            return True
+
+    def has_counter(self, key):
+        return bool(self.sql(
+            'select 1 from counter where queue = ? and key = ? limit 1',
+            (self.name, key), results=True))
+
     def result_store_size(self):
         return self.sql('select count(*) from kv where queue=?', (self.name,),
                         results=True)[0][0]
@@ -1359,6 +1416,20 @@ class PostgresStorage(BaseSqlStorage):
         self.sql('delete from {} where queue = %s and key = %s'.format(
             self.table_counter), (self.name, self._key(key)))
 
+    def put_counter_if_empty(self, key, value=1):
+        with self.db() as curs:
+            curs.execute('insert into {t} (queue, key, value) '
+                         'values (%s, %s, %s) on conflict do nothing'.format(
+                             t=self.table_counter),
+                         (self.name, self._key(key), value))
+            return curs.rowcount == 1
+
+    def has_counter(self, key):
+        return bool(self.sql(
+            'select 1 from {} where queue = %s and key = %s limit 1'.format(
+                self.table_counter), (self.name, self._key(key)),
+            results=True))
+
     def result_store_size(self):
         return self.sql('select count(*) from {} where queue = %s'.format(
             self.table_kv), (self.name,), results=True)[0][0]
@@ -1627,6 +1698,20 @@ class FileStorage(BaseStorage):
         with self.lock:
             if os.path.exists(filename):
                 os.unlink(filename)
+
+    def put_counter_if_empty(self, key, value=1):
+        filename = self._counter_filename(key)
+        with self.lock:
+            if os.path.exists(filename):
+                return False
+            if not os.path.exists(self.counter_path):
+                os.makedirs(self.counter_path)
+            with open(filename, 'wt') as fh:
+                fh.write(str(value))
+            return True
+
+    def has_counter(self, key):
+        return os.path.exists(self._counter_filename(key))
 
     def _result_files(self):
         for root, _, filenames in os.walk(self.result_path):

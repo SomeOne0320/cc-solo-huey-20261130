@@ -299,6 +299,25 @@ class SqlStorage(BaseStorage):
                 (self.Counter.queue == self.name) &
                 (self.Counter.key == key)).execute()
 
+    def put_counter_if_empty(self, key, value=1):
+        self.check_conn()
+        try:
+            with self.atomic():
+                self.Counter.insert(queue=self.name, key=key,
+                                    value=value).execute()
+        except IntegrityError:
+            return False
+        else:
+            return True
+
+    def has_counter(self, key):
+        self.check_conn()
+        return (self.Counter
+                .select()
+                .where((self.Counter.queue == self.name) &
+                       (self.Counter.key == key))
+                .exists())
+
     def result_store_size(self):
         return self.kv().count()
 

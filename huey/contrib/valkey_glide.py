@@ -120,6 +120,12 @@ class ValkeyGlideStorage(RedisStorage):
     def delete_counter(self, key):
         self.conn.hdel(self.counter_key, [key])
 
+    def put_counter_if_empty(self, key, value=1):
+        return bool(self.conn.hsetnx(self.counter_key, key, value))
+
+    def has_counter(self, key):
+        return bool(self.conn.hexists(self.counter_key, key))
+
     def flush_counters(self):
         self.conn.delete([self.counter_key])
 

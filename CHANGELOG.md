@@ -5,6 +5,13 @@ Changelog
 
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
+* Make chord member-result tracking idempotent and concurrency-safe. A member
+  position now contributes its terminal state at most once (the first
+  registered value wins), and the chord callback is dispatched exactly once
+  even when a member is redelivered or the last members finish concurrently on
+  shared Redis/SQLite storage. Adds atomic counter-store primitives
+  `put_counter_if_empty()` and `has_counter()` to the storage backends.
+
 ## 3.5.4
 
 * Fix possible hang if worker holding the stop flag was killed while holding

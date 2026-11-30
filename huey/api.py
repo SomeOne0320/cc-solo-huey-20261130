@@ -551,23 +551,52 @@ class Huey(object):
             task = task.on_complete
 
     def _check_chord(self, cc, value):
-        chord_key = 'chord:%s' % cc.cid
+        done_key = 'chord:%s:done' % cc.cid
         result_key = 'chord:%s:%s' % (cc.cid, cc.idx)
-        self.put_result(result_key, value)
 
-        if self.storage.incr(chord_key) == cc.size:
-            self.storage.delete_counter(chord_key)
+        # Once the chord has finalized, a member completion that arrives
+        # afterwards (e.g. a redelivered task) is a complete no-op: it neither
+        # rewrites results nor touches the bookkeeping.
+        if self.storage.has_counter(done_key):
+            return
 
-            # Expiring storages implement pop_data as a peek.
-            results = []
-            for idx in range(cc.size):
-                key = 'chord:%s:%s' % (cc.cid, idx)
-                results.append(self.get(key, peek=True))
-                self.delete(key)
+        # A member position contributes its terminal state at most once. The
+        # put-if-empty is atomic on every storage backend, so a redelivered or
+        # concurrently-finishing member neither overwrites the first registered
+        # state nor counts the same position twice. A member that will retry
+        # never reaches here, so the chord keeps waiting until the final value.
+        if not self.put_if_empty(result_key, value):
+            return
 
-            callback = cc.callback
-            callback.extend_data((results,))
-            self.enqueue(callback)
+        # Another worker may have finalized the chord in the gap between the
+        # done-check above and our slot write. If so, remove the slot we just
+        # created so no bookkeeping is left behind, then stand down.
+        if self.storage.has_counter(done_key):
+            self.delete(result_key)
+            return
+
+        keys = ['chord:%s:%s' % (cc.cid, idx) for idx in range(cc.size)]
+        data = self.storage.peek_many(keys)
+        if len(data) != cc.size:
+            return
+
+        # All members have now registered a terminal state. Atomically claim
+        # the finalization: the counter-store set-if-empty succeeds for exactly
+        # one worker, so the callback is dispatched once even when the last
+        # members finish at the same time.
+        if not self.storage.put_counter_if_empty(done_key):
+            return
+
+        # Read the results in the order the members were submitted, then clear
+        # the per-member result bookkeeping. The completion flag stays in the
+        # counter store so a redelivered member is ignored from now on.
+        results = [self.serializer.deserialize(data[key]) for key in keys]
+        for key in keys:
+            self.delete(key)
+
+        callback = cc.callback
+        callback.extend_data((results,))
+        self.enqueue(callback)
 
     def _requeue_task(self, task, timestamp, retry_eta=None):
         task.retries -= 1
